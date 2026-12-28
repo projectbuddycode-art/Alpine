@@ -293,7 +293,7 @@ function sample(keys,t){
 const state={};
 // ---------- MAGI-2 flight clips: scroll-scrubbed from a decoded JPEG frame cache (WebCodecs worker)
 const CLIP_URLS=["https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGWJOttwIXH07lWA1P/hf_20261213_161927_b2a810dd-1463-4edd-bed7-b5499cc5327b.mp4","https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGWJOttwIXH07lWA1P/hf_20261213_161930_d5746f74-e791-4735-910d-44fa2992512e.mp4","https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGWJOttwIXH07lWA1P/hf_20261213_161933_f4aacb64-d042-490f-bf60-94f1864eed2a.mp4","https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGWJOttwIXH07lWA1P/hf_20261213_161937_40a0f2b6-9401-430f-86c1-5dffd58d9c66.mp4","https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGWJOttwIXH07lWA1P/hf_20261213_161940_0dd76633-2a94-49d9-abfc-fe0b5823d9f6.mp4"];
-const cv=document.getElementById('flight'),cx=cv.getContext('2d');
+const cv=document.getElementById('flight'),cx=cv.getContext('2d',{alpha:false});
 const SMALL=()=>Math.min(innerWidth,innerHeight)<820;
 // clip spans on the 10 s reference timeline; between spans the page holds on the clip's last frame
 const SPANS=[[1.2,2.3],[2.45,3.7],[4.3,5.75],[6.45,7.5],[8.0,8.7]];
@@ -305,69 +305,114 @@ function videoAt(t){
     if(t>=b&&t<nx)return {c,p:1};}
   return null;
 }
-const ENC_SRC=`onmessage=async e=>{const {i,bmp,cw,ch}=e.data;const oc=new OffscreenCanvas(cw,ch),x=oc.getContext('2d');x.drawImage(bmp,0,0,cw,ch);bmp.close();postMessage({i,blob:await oc.convertToBlob({type:'image/jpeg',quality:.88})});};`;
+const MAX_VIDEO_RANGE_BYTES=12*1024*1024;
 const WORKER_SRC=`importScripts('https://unpkg.com/mp4box@0.5.2/dist/mp4box.all.min.js');
-const ENC_SRC=${JSON.stringify(ENC_SRC)};
-onmessage=async e=>{const {url,cw,ch}=e.data;try{
- const encURL=URL.createObjectURL(new Blob([ENC_SRC],{type:'text/javascript'}));const encs=Array.from({length:3},()=>new Worker(encURL));let out=0;
- encs.forEach(w=>w.onmessage=m=>{out--;postMessage(m.data)});
- const buf=await (await fetch(url,{mode:'cors'})).arrayBuffer();buf.fileStart=0;
- const mp4=MP4Box.createFile();let track=null;const samples=[];
- mp4.onReady=info=>{track=info.videoTracks[0];mp4.setExtractionOptions(track.id,null,{nbSamples:100000});mp4.start()};
- mp4.onSamples=(id,u,s)=>{for(const x of s)samples.push(x)};mp4.appendBuffer(buf);mp4.flush();
- const trak=mp4.getTrackById(track.id);const entry=trak.mdia.minf.stbl.stsd.entries[0];const box=entry.avcC||entry.hvcC;
- const ds=new DataStream(undefined,0,DataStream.BIG_ENDIAN);box.write(ds);const desc=new Uint8Array(ds.buffer,8);
- postMessage({total:samples.length});
- let n=0;const pend=[];
- const dec=new VideoDecoder({output:f=>{const i=n++;out++;pend.push(createImageBitmap(f).then(b=>{f.close();encs[i%3].postMessage({i,bmp:b,cw,ch},[b])}))},error:err=>postMessage({err:String(err)})});
- dec.configure({codec:track.codec,codedWidth:track.video.width,codedHeight:track.video.height,description:desc});
- const wait=()=>new Promise(r=>setTimeout(r,4));
- for(const s of samples){while(out>16||dec.decodeQueueSize>6)await wait();dec.decode(new EncodedVideoChunk({type:s.is_sync?'key':'delta',timestamp:s.cts*1e6/s.timescale,duration:s.duration*1e6/s.timescale,data:s.data}))}
- await dec.flush();await Promise.all(pend);while(out>0)await wait();dec.close();encs.forEach(w=>w.terminate());postMessage({done:true,n});
-}catch(err){postMessage({err:String(err)})}};`;
-const clips=CLIP_URLS.map(()=>({slots:[],avail:0,total:0,done:false}));window.__clips=clips;
-function loadClip(c){return new Promise(res=>{
-  if(!('VideoDecoder' in window)){res();return}
-  const w=new Worker(URL.createObjectURL(new Blob([WORKER_SRC],{type:'text/javascript'})));const C=clips[c];
-  const cw=SMALL()?1280:1600,ch=SMALL()?720:900;
-  w.onmessage=e=>{const m=e.data;if(m.total)C.total=m.total;
-    if(m.blob){C.slots[m.i]=m.blob;while(C.slots[C.avail])C.avail++;}
-    if(m.done||m.err){C.done=true;if(m.err)console.warn('clip',c,m.err);w.terminate();res()}};
-  w.postMessage({url:CLIP_URLS[c],cw,ch});})}
-// two decoders at a time, in ride order
-(async()=>{if(!CLIP_URLS.length)return;await Promise.all([loadClip(0),loadClip(1)]);await Promise.all([loadClip(2),loadClip(3)]);await loadClip(4)})();
-// bitmap LRU with look-ahead around the shown frame
-const bmp=new Map();let inflight=0,wantList=[];const CACHE=SMALL()?40:70;
+const MAX_RANGE_BYTES=${MAX_VIDEO_RANGE_BYTES};
+let clip=0,cw=0,ch=0,url='',samples=[],presentation=[],frameByTimestamp=new Map(),codecConfig=null,canvas=null,context=null,decoder=null,activeRequest=null,decodeCursor=0,decodedThroughPresentation=-1,decoderFlushed=false,decoderError=null,queued=null,running=false,disposed=false,cancelledGeneration=-1,decoderResetCount=0,metadataBytes=0,sampleTimescale=0,rangeBytesInUse=0,rangeBytesFetched=0,rangeBytesPeak=0,rangeRequestCount=0,fullFileBuffer=null;
+function sendError(stage,error){postMessage({type:'error',stage,error:String(error),decoderResets:decoderResetCount})}
+async function initialize(m){
+ try{
+  clip=m.clip;cw=m.cw;ch=m.ch;url=m.url;
+  const response=await fetch(url,{mode:'cors',headers:{Range:'bytes=0-65535'}});if(!response.ok)throw new Error('Clip metadata request failed: '+response.status);
+  const header=await response.arrayBuffer();metadataBytes=header.byteLength;rangeBytesFetched+=header.byteLength;rangeRequestCount++;
+  if(response.status===200){if(header.byteLength>MAX_RANGE_BYTES)throw new Error('Full-file fallback exceeds media memory limit');fullFileBuffer=new Uint8Array(header);rangeBytesInUse=header.byteLength;rangeBytesPeak=header.byteLength}
+  header.fileStart=0;
+  const mp4=MP4Box.createFile();let track=null,videoTrackInfo=null,parseError=null;
+  mp4.onError=error=>{parseError=String(error)};
+  mp4.onReady=info=>{videoTrackInfo=info.videoTracks&&info.videoTracks[0];track=videoTrackInfo&&mp4.getTrackById(videoTrackInfo.id);if(!track)parseError='Video track unavailable';else{samples=track.samples||[];sampleTimescale=track.mdia.mdhd.timescale}};
+  mp4.appendBuffer(header);mp4.flush();
+  if(parseError)throw new Error(parseError);if(!track||!samples.length)throw new Error('Clip sample table unavailable in metadata range');
+  const entry=track.mdia.minf.stbl.stsd.entries[0],box=entry&&(entry.avcC||entry.hvcC);
+  if(!box)throw new Error('Video codec description unavailable');
+  const stream=new DataStream(undefined,0,DataStream.BIG_ENDIAN);box.write(stream);
+  codecConfig={codec:videoTrackInfo.codec,codedWidth:videoTrackInfo.video.width,codedHeight:videoTrackInfo.video.height,description:new Uint8Array(stream.buffer,8).slice()};
+  presentation=samples.map((sample,decodeIndex)=>({sample,decodeIndex,timestamp:Math.round(sample.cts*1e6/sampleTimescale)})).sort((a,b)=>a.timestamp-b.timestamp);
+  frameByTimestamp=new Map(presentation.map((frame,index)=>[frame.timestamp,index]));
+  canvas=new OffscreenCanvas(cw,ch);context=canvas.getContext('2d');if(!context)throw new Error('OffscreenCanvas context unavailable');
+  context.imageSmoothingEnabled=true;context.imageSmoothingQuality='high';
+  postMessage({type:'ready',clip,total:presentation.length,sampleBytes:samples.reduce((bytes,sample)=>bytes+sample.size,0),metadataBytes,syncFrames:presentation.flatMap((frame,index)=>frame.sample.is_sync?[index]:[])});
+ }catch(error){sendError('extract',error)}
+}
+function configureDecoder(start){decoderError=null;const current=new VideoDecoder({
+ output(frame){try{const request=activeRequest,index=frameByTimestamp.get(Math.round(frame.timestamp));if(request){request.outputCount++;request.lastOutputTimestamp=Math.round(frame.timestamp);request.lastMappedIndex=index??null}if(!request||request.generation===cancelledGeneration||index===undefined||!request.wanted.has(index)||request.sent.has(index))return;context.clearRect(0,0,cw,ch);context.drawImage(frame,0,0,cw,ch);const bitmap=canvas.transferToImageBitmap();request.sent.add(index);try{postMessage({type:'frame',clip,index,generation:request.generation,decodeMs:performance.now()-request.startedAt-request.fetchMs,fetchMs:request.fetchMs,rangeBytesInUse,rangeBytesPeak,rangeBytesFetched,rangeRequestCount,metadataBytes,fullFileBytes:fullFileBuffer?.byteLength||0,queuePeak:request.queuePeak,bitmap},[bitmap])}catch(error){bitmap.close();decoderError=error}}catch(error){decoderError=error}finally{frame.close()}},
+ error(error){decoderError=error}
+ });
+ try{current.configure(codecConfig);decoder=current;decodeCursor=start;decodedThroughPresentation=-1;decoderFlushed=false}catch(error){try{current.close()}catch{}throw error}
+}
+async function loadSampleRange(first,last,requestState){
+ if(fullFileBuffer){rangeBytesInUse=fullFileBuffer.byteLength;rangeBytesPeak=Math.max(rangeBytesPeak,rangeBytesInUse);return {bytes:fullFileBuffer,base:0}}
+ const firstOffset=samples[first].offset,lastEnd=samples[last].offset+samples[last].size,started=performance.now();if(lastEnd-firstOffset>MAX_RANGE_BYTES)throw new Error('Requested sample window exceeds media memory limit');rangeRequestCount++;
+ const response=await fetch(url,{mode:'cors',headers:{Range:'bytes='+firstOffset+'-'+(lastEnd-1)}});if(!response.ok)throw new Error('Sample range request failed: '+response.status);
+ const bytes=new Uint8Array(await response.arrayBuffer());requestState.fetchMs+=performance.now()-started;requestState.rangeBytes+=bytes.byteLength;rangeBytesFetched+=bytes.byteLength;
+ let base=firstOffset;if(response.status===200){if(bytes.byteLength>MAX_RANGE_BYTES)throw new Error('Full-file fallback exceeds media memory limit');if(bytes.byteLength<lastEnd)throw new Error('Full-file range fallback was truncated');fullFileBuffer=bytes;base=0}else if(response.status!==206)throw new Error('Unexpected range response: '+response.status);else if(bytes.byteLength<lastEnd-firstOffset)throw new Error('Sample range response was truncated');
+ rangeBytesInUse=fullFileBuffer?fullFileBuffer.byteLength:bytes.byteLength;rangeBytesPeak=Math.max(rangeBytesPeak,rangeBytesInUse);return {bytes:fullFileBuffer||bytes,base};
+}
+async function decodeRequest(request){
+ const wanted=new Set(request.frames.filter(index=>Number.isInteger(index)&&index>=0&&index<presentation.length));if(!wanted.size)return;
+ const wantedIndexes=[...wanted],minWanted=Math.min(...wantedIndexes),maxWanted=Math.max(...wantedIndexes),minDecode=presentation[minWanted].decodeIndex;
+ if(decoderFlushed||(decoder&&minWanted<=decodedThroughPresentation-2)){if(decoder&&decoder.state!=='closed')decoder.close();decoderResetCount++;decoder=null;decodeCursor=0;decodedThroughPresentation=-1;decoderFlushed=false}
+ if(!decoder){let start=0;for(let index=0;index<=minDecode;index++)if(samples[index].is_sync)start=index;configureDecoder(start)}
+ let end=0;for(let index=0;index<=maxWanted;index++)end=Math.max(end,presentation[index].decodeIndex);
+ request.startedAt=performance.now();request.fetchMs=0;request.rangeBytes=0;request.queuePeak=decoder.decodeQueueSize;const requestState={generation:request.generation,wanted,sent:new Set(),startedAt:request.startedAt,fetchMs:0,rangeBytes:0,queuePeak:request.queuePeak,inputCount:0,outputCount:0,lastOutputTimestamp:null,lastMappedIndex:null};activeRequest=requestState;
+ const feedThrough=async last=>{if(decodeCursor>last)return;const range=await loadSampleRange(decodeCursor,last,requestState);request.fetchMs=requestState.fetchMs;request.rangeBytes=requestState.rangeBytes;try{while(decodeCursor<=last){if(request.generation===cancelledGeneration)throw new Error('request cancelled');while(decoder.decodeQueueSize>=2){requestState.queuePeak=Math.max(requestState.queuePeak,decoder.decodeQueueSize);await new Promise(resolve=>setTimeout(resolve,4));if(request.generation===cancelledGeneration)throw new Error('request cancelled');if(decoderError)throw new Error(String(decoderError))}const sample=samples[decodeCursor++],start=sample.offset-range.base,end=start+sample.size;if(start<0||end>range.bytes.byteLength)throw new Error('Sample byte range did not cover encoded chunk');const timestamp=Math.round(sample.cts*1e6/sampleTimescale),duration=Math.round(sample.duration*1e6/sampleTimescale);decoder.decode(new EncodedVideoChunk({type:sample.is_sync?'key':'delta',timestamp,duration,data:range.bytes.subarray(start,end)}));requestState.inputCount++;requestState.queuePeak=Math.max(requestState.queuePeak,decoder.decodeQueueSize);request.queuePeak=requestState.queuePeak;const index=frameByTimestamp.get(timestamp);if(index!==undefined)decodedThroughPresentation=Math.max(decodedThroughPresentation,index);if(decodeCursor%8===0)await new Promise(resolve=>setTimeout(resolve,0))}}finally{if(!fullFileBuffer)rangeBytesInUse=0}};
+ try{
+  await feedThrough(end);
+  while(requestState.sent.size<wanted.size){if(request.generation===cancelledGeneration)throw new Error('request cancelled');if(decoderError)throw new Error(String(decoderError));if(decodeCursor<samples.length){await new Promise(resolve=>setTimeout(resolve,4));if(requestState.sent.size===wanted.size)break;end=Math.min(samples.length-1,Math.max(end+4,decodeCursor+3));await feedThrough(end);continue}if(!decoderFlushed){await decoder.flush();decoderFlushed=true;continue}throw new Error('Requested frame output incomplete: wanted='+[...wanted].join(',')+' sent='+[...requestState.sent].join(',')+' inputs='+requestState.inputCount+' outputs='+requestState.outputCount+' lastTs='+requestState.lastOutputTimestamp+' mapped='+requestState.lastMappedIndex)}
+ }finally{if(activeRequest===requestState)activeRequest=null;if(!fullFileBuffer)rangeBytesInUse=0}
+}
+async function pump(){if(running||!queued||disposed||!presentation.length)return;const request=queued;queued=null;running=true;try{await decodeRequest(request)}catch(error){if(request.generation!==cancelledGeneration)sendError('decode',error)}finally{running=false;if(!disposed)postMessage({type:'done',generation:request.generation,decodeMs:request.startedAt?performance.now()-request.startedAt-(request.fetchMs||0):0,fetchMs:request.fetchMs||0,rangeBytes:request.rangeBytes||0,rangeBytesInUse,rangeBytesPeak,rangeBytesFetched,rangeRequestCount,metadataBytes,fullFileBytes:fullFileBuffer?.byteLength||0,queuePeak:request.queuePeak||0,decoderResets:decoderResetCount});pump()}}
+onmessage=e=>{const message=e.data;if(message.type==='init'){initialize(message);return}if(message.type==='request'){queued=message;pump();return}if(message.type==='cancel'){cancelledGeneration=message.generation;queued=null}};`;
+const clips=CLIP_URLS.map(()=>({total:0,sampleBytes:0,syncFrames:[],ready:false,done:false,error:null,failures:0,retryAt:0}));window.__clips=clips;
+const frameCache=new Map(),FRAME_BYTES=(SMALL()?1280*720:1600*900)*4,CACHE=SMALL()?6:8,MAX_REQUEST_FRAMES=3,MAX_DECODER_FRAMES=2,MAX_STANDBY_SEED_FRAMES=3,CACHE_BYTES=CACHE*FRAME_BYTES;
 const keyOf=(c,i)=>c*1000+i;
-function startDecode(k){const c=Math.floor(k/1000),i=k%1000;const e={b:null};bmp.set(k,e);inflight++;
-  createImageBitmap(clips[c].slots[i]).then(b=>{inflight--;if(bmp.get(k)===e)e.b=b;else b.close();pump()},()=>{inflight--;bmp.delete(k);pump()});
-  while(bmp.size>CACHE){const o=bmp.keys().next().value,v=bmp.get(o);if(v.b&&v.b!==lastB)v.b.close();bmp.delete(o)}}
-function pump(){for(const k of wantList){if(inflight>=6)break;const c=Math.floor(k/1000),i=k%1000;if(i<clips[c].avail&&!bmp.has(k))startDecode(k)}}
-function want(list){wantList=list;for(let j=list.length-1;j>=0;j--){const e=bmp.get(list[j]);if(e){bmp.delete(list[j]);bmp.set(list[j],e)}}pump()}
-let lastB=null,drawnKey='',flightOn=false;
+let cacheBytes=0,lastB=null,lastBFrameKey=null,drawnKey='',flightOn=false,activeWorker=null,standbyWorker=null,desiredFrames=null,disposed=false,prefetchTimer=0,lastDemandAt=0;
+const workerPool=new Map(),MAX_MEDIA_WORKERS=2;
+const cacheStats={hits:0,misses:0,evictions:0,closed:0,decoded:0,peakEntries:0,peakBytes:0,peakTotalBytes:0,peakFrames:0,requests:0,cancellations:0,workerTerminations:0,exactDraws:0,nearestDraws:0,heldFrameDraws:0,unavailableDraws:0,decodeLatencyTotal:0,decodeLatencyCount:0,decodeLatencyMax:0,queueDepthPeak:0,decoderResets:0,rangeBytesFetched:0,rangeRequestCount:0,rangeFetchMs:0,peakRangeBytes:0,waitTotal:0,waitCount:0,waitMax:0};
+const frameWaits=new Map(),MAX_FRAME_WAITS=32;
+function updateCachePeak(extraBytes=0,extraFrames=0){const workers=[...workerPool.values()],outstanding=workers.reduce((sum,state)=>sum+(state.outstanding||0),0),decoderFrames=workerPool.size*MAX_DECODER_FRAMES,frameBytes=cacheBytes+(outstanding+decoderFrames)*FRAME_BYTES+extraBytes,rangeBytes=workers.reduce((sum,state)=>sum+(state.rangeBytesPeak||0),0);cacheStats.peakEntries=Math.max(cacheStats.peakEntries,frameCache.size);cacheStats.peakFrames=Math.max(cacheStats.peakFrames,frameCache.size+outstanding+decoderFrames+extraFrames);cacheStats.peakBytes=Math.max(cacheStats.peakBytes,frameBytes);cacheStats.peakTotalBytes=Math.max(cacheStats.peakTotalBytes||0,frameBytes+rangeBytes)}
+function closeBitmap(bitmap){if(!bitmap)return;if(lastB===bitmap){lastB=null;lastBFrameKey=null;drawnKey=''}try{bitmap.close();cacheStats.closed++}catch{}}
+const bitmapWidth=bitmap=>bitmap.displayWidth||bitmap.width;
+const bitmapHeight=bitmap=>bitmap.displayHeight||bitmap.height;
+function trimBitmaps(extraBytes=0,extraEntries=0){while(frameCache.size+extraEntries>CACHE||cacheBytes+extraBytes>CACHE_BYTES){let candidate=null;for(const item of frameCache){if(item[0]!==lastBFrameKey){candidate=item;break}}if(!candidate)break;const [key,entry]=candidate;frameCache.delete(key);cacheBytes-=entry.bytes;cacheStats.evictions++;closeBitmap(entry.bitmap)}}
+function getBitmap(key){const entry=frameCache.get(key);if(!entry){cacheStats.misses++;return null}frameCache.delete(key);frameCache.set(key,entry);cacheStats.hits++;return entry.bitmap}
+function cacheBitmap(key,bitmap){const old=frameCache.get(key);if(old){cacheBytes-=old.bytes;closeBitmap(old.bitmap);frameCache.delete(key)}const bytes=bitmapWidth(bitmap)*bitmapHeight(bitmap)*4;updateCachePeak(bytes,1);trimBitmaps(bytes,1);frameCache.set(key,{bitmap,bytes});cacheBytes+=bytes;cacheStats.decoded++;const requestedAt=frameWaits.get(key);if(requestedAt!==undefined){const wait=performance.now()-requestedAt;frameWaits.delete(key);cacheStats.waitTotal+=wait;cacheStats.waitCount++;cacheStats.waitMax=Math.max(cacheStats.waitMax,wait)}updateCachePeak()}
+function clearBitmaps(){for(const entry of frameCache.values())closeBitmap(entry.bitmap);frameCache.clear();cacheBytes=0;lastB=null;lastBFrameKey=null;drawnKey=''}
+function isRelevantFrame(key){const video=videoAt(target);if(!video||Math.floor(key/1000)!==video.c)return false;const index=key%1000,total=clips[video.c].total||106;return Math.abs(index-Math.round(video.p*(total-1)))<6}
+function stopWorker(state){if(!state)return;if(activeWorker===state)activeWorker=null;if(standbyWorker===state)standbyWorker=null;if(workerPool.get(state.clip)===state)workerPool.delete(state.clip);if(state.ready)cacheStats.workerTerminations++;state.worker.onmessage=event=>{if(event.data.bitmap)closeBitmap(event.data.bitmap)};state.worker.onerror=state.worker.onmessageerror=null;state.outstanding=0;state.rangeBytesInUse=0;state.fullFileBytes=0;try{state.worker.terminate()}catch{}URL.revokeObjectURL(state.url);clips[state.clip].ready=false;clips[state.clip].done=true;clips[state.clip].sampleBytes=0;updateCachePeak()}
+function recordWorkerError(clip,error){const status=clips[clip];status.error=String(error);status.failures++;status.retryAt=Date.now()+Math.min(5000,250*Math.pow(2,Math.min(status.failures-1,4)));status.ready=false;status.done=true;console.warn('clip',clip,status.error);scheduleRender()}
+function workerFailed(state,error){if(activeWorker!==state&&standbyWorker!==state)return;stopWorker(state);recordWorkerError(state.clip,error)}
+function recordWorkerMetrics(state,message){cacheStats.queueDepthPeak=Math.max(cacheStats.queueDepthPeak,message.queuePeak||0);const resets=message.decoderResets||0;if(resets>state.resetCountSeen){cacheStats.decoderResets+=resets-state.resetCountSeen;state.resetCountSeen=resets}const fetched=message.rangeBytesFetched||0;if(fetched>state.rangeBytesFetched){cacheStats.rangeBytesFetched+=fetched-state.rangeBytesFetched;state.rangeBytesFetched=fetched}const rangeRequests=message.rangeRequestCount||0;if(rangeRequests>state.rangeRequestCount){cacheStats.rangeRequestCount+=rangeRequests-state.rangeRequestCount;state.rangeRequestCount=rangeRequests}if(message.generation!==undefined&&message.generation!==state.lastRangeMetricGeneration){cacheStats.rangeFetchMs+=message.fetchMs||0;state.lastRangeMetricGeneration=message.generation}state.rangeBytesInUse=message.rangeBytesInUse||0;state.rangeBytesPeak=Math.max(state.rangeBytesPeak||0,message.rangeBytesPeak||0);state.fullFileBytes=message.fullFileBytes||0;state.metadataBytes=message.metadataBytes||state.metadataBytes||0;const concurrentPeak=[...workerPool.values()].reduce((sum,worker)=>sum+(worker.rangeBytesPeak||0),0);cacheStats.peakRangeBytes=Math.max(cacheStats.peakRangeBytes,concurrentPeak);if(Number.isFinite(message.decodeMs)&&message.decodeMs>0){cacheStats.decodeLatencyTotal+=message.decodeMs;cacheStats.decodeLatencyCount++;cacheStats.decodeLatencyMax=Math.max(cacheStats.decodeLatencyMax,message.decodeMs)}}
+function dispatchFrames(){const state=activeWorker;if(!state||!state.ready||state.busy||!desiredFrames||desiredFrames.clip!==state.clip||document.hidden)return;const total=clips[state.clip].total,primary=desiredFrames.frames[0],primaryMissing=!frameCache.has(keyOf(state.clip,primary));if(!primaryMissing&&performance.now()-lastDemandAt<120){if(!prefetchTimer)prefetchTimer=setTimeout(()=>{prefetchTimer=0;dispatchFrames()},Math.max(1,120-(performance.now()-lastDemandAt)));return}const frames=desiredFrames.frames.filter(index=>index<total&&!frameCache.has(keyOf(state.clip,index))).slice(0,MAX_REQUEST_FRAMES);if(!frames.length)return;state.busy=true;state.generation++;state.activeFrames=frames;state.activeDirection=scrollDirection;state.cancelSent=false;state.outstanding=frames.length;cacheStats.requests++;updateCachePeak();try{state.worker.postMessage({type:'request',generation:state.generation,frames})}catch(error){workerFailed(state,error)}}
+function requestStandbySeed(state){if(!state?.ready||state.busy||state.seedRequested)return;const frames=Array.from({length:MAX_STANDBY_SEED_FRAMES},(_,distance)=>state.seedIndex+state.seedDirection*distance).filter(index=>index>=0&&index<clips[state.clip].total);if(!frames.length)return;state.seedRequested=true;state.busy=true;state.generation++;state.activeFrames=frames;state.outstanding=frames.length;cacheStats.requests++;updateCachePeak();try{state.worker.postMessage({type:'request',generation:state.generation,frames})}catch(error){workerFailed(state,error)}}
+function createWorker(clip,standby,seedIndex=0,seedDirection=1){if(disposed||document.hidden||workerPool.size>=MAX_MEDIA_WORKERS)return null;const status=clips[clip];if(Date.now()<status.retryAt)return null;if(!('VideoDecoder'in window)){recordWorkerError(clip,'VideoDecoder unavailable');return null}let workerURL,worker;try{workerURL=URL.createObjectURL(new Blob([WORKER_SRC],{type:'text/javascript'}));worker=new Worker(workerURL)}catch(error){if(workerURL)URL.revokeObjectURL(workerURL);recordWorkerError(clip,error);return null}status.error=null;status.ready=false;status.done=false;const state={clip,worker,url:workerURL,ready:false,busy:false,generation:0,resetCountSeen:0,startedAt:performance.now(),seedIndex,seedDirection,seedRequested:false,rangeBytesInUse:0,rangeBytesPeak:0,rangeBytesFetched:0,rangeRequestCount:0,lastRangeMetricGeneration:-1,fullFileBytes:0,metadataBytes:0};workerPool.set(clip,state);if(standby)standbyWorker=state;else activeWorker=state;
+ worker.onmessage=event=>{const message=event.data;if(activeWorker!==state&&standbyWorker!==state){if(message.bitmap)closeBitmap(message.bitmap);return}if(message.type==='ready'){status.total=message.total;status.sampleBytes=message.sampleBytes||0;status.metadataBytes=message.metadataBytes||0;status.syncFrames=message.syncFrames||[];state.metadataBytes=status.metadataBytes;status.ready=true;status.done=false;state.ready=true;state.readyAt=performance.now();state.startupMs=state.readyAt-state.startedAt;status.failures=0;status.retryAt=0;if(activeWorker===state)dispatchFrames();else requestStandbySeed(state);scheduleRender();return}if(message.type==='frame'){recordWorkerMetrics(state,message);const bytes=bitmapWidth(message.bitmap)*bitmapHeight(message.bitmap)*4;state.outstanding=Math.max(0,state.outstanding-1);updateCachePeak(bytes,1);if(message.generation!==state.generation){closeBitmap(message.bitmap);return}cacheBitmap(keyOf(clip,message.index),message.bitmap);if(activeWorker===state&&isRelevantFrame(keyOf(clip,message.index))){scheduleRender();prewarmWorker(clip+scrollDirection,scrollDirection)}return}if(message.type==='done'){recordWorkerMetrics(state,message);if(message.generation===state.generation){state.busy=false;state.outstanding=0;updateCachePeak();if(activeWorker===state){scheduleRender();dispatchFrames()}}return}if(message.type==='error'){recordWorkerMetrics(state,message);workerFailed(state,message.stage+': '+message.error)}};
+ worker.onerror=event=>workerFailed(state,event.message||'Worker execution failed');worker.onmessageerror=()=>workerFailed(state,'Worker message could not be decoded');try{worker.postMessage({type:'init',clip,url:CLIP_URLS[clip],cw:SMALL()?1280:1600,ch:SMALL()?720:900})}catch(error){workerFailed(state,error)}return state}
+function prewarmWorker(clip,direction=1){if(clip<0||clip>=clips.length||activeWorker?.clip===clip||standbyWorker?.clip===clip||workerPool.has(clip))return;if(standbyWorker)stopWorker(standbyWorker);if(workerPool.size>=MAX_MEDIA_WORKERS)return;const total=clips[clip].total||106,seedIndex=direction>0?0:total-1;createWorker(clip,true,seedIndex,direction)}
+function startWorker(clip){if(disposed||document.hidden)return null;if(activeWorker?.clip===clip)return activeWorker;const prepared=workerPool.get(clip);if(prepared){const previous=activeWorker;activeWorker=prepared;if(standbyWorker===prepared)standbyWorker=null;if(previous&&previous!==prepared){previous.asStandby=true;standbyWorker=previous}if(activeWorker.ready)dispatchFrames();return activeWorker}if(standbyWorker)stopWorker(standbyWorker);const previous=activeWorker;if(previous){activeWorker=null;previous.asStandby=true;standbyWorker=previous}return createWorker(clip,false)}
+function requestFrames(clip,current,direction,total){const frames=[current];for(let distance=1;distance<MAX_REQUEST_FRAMES;distance++){const index=current+direction*distance;if(index>=0&&index<total)frames.push(index)}const key=keyOf(clip,current);if(!frameCache.has(key)&&!frameWaits.has(key)){frameWaits.set(key,performance.now());while(frameWaits.size>MAX_FRAME_WAITS)frameWaits.delete(frameWaits.keys().next().value)}else if(frameCache.has(key))frameWaits.delete(key);if(prefetchTimer){clearTimeout(prefetchTimer);prefetchTimer=0}lastDemandAt=performance.now();desiredFrames={clip,frames:[...new Set(frames)]};if(!activeWorker||activeWorker.clip!==clip)startWorker(clip);else if(activeWorker.busy&&!activeWorker.cancelSent&&(direction!==activeWorker.activeDirection||Math.abs(current-(activeWorker.activeFrames?.[0]??current))>MAX_REQUEST_FRAMES*30)){activeWorker.cancelSent=true;cacheStats.cancellations++;try{activeWorker.worker.postMessage({type:'cancel',generation:activeWorker.generation})}catch{}}dispatchFrames()}
+window.__frameCacheStats=()=>{const workers=[...workerPool.values()],outstanding=workers.reduce((sum,state)=>sum+(state.outstanding||0),0),decoderFrames=workerPool.size*MAX_DECODER_FRAMES,frameBytes=cacheBytes+(outstanding+decoderFrames)*FRAME_BYTES,retainedRangeBytes=workers.reduce((sum,state)=>sum+(state.rangeBytesInUse||0)+(state.fullFileBytes||0),0),indexedSampleBytes=workers.reduce((sum,state)=>sum+(clips[state.clip].sampleBytes||0),0),frameCapacity=CACHE+MAX_REQUEST_FRAMES+MAX_STANDBY_SEED_FRAMES+MAX_MEDIA_WORKERS*MAX_DECODER_FRAMES,frameBudgetBytes=frameCapacity*FRAME_BYTES;return {capacity:CACHE,requestCapacity:MAX_REQUEST_FRAMES,standbySeedCapacity:MAX_STANDBY_SEED_FRAMES,decoderQueueCapacity:MAX_DECODER_FRAMES,totalFrameCapacity:frameCapacity,estimatedCapacityBytes:frameBudgetBytes,estimatedMaxRangeBytes:MAX_MEDIA_WORKERS*MAX_VIDEO_RANGE_BYTES,estimatedTotalCapacityBytes:frameBudgetBytes+MAX_MEDIA_WORKERS*MAX_VIDEO_RANGE_BYTES,entries:frameCache.size,estimatedCacheBytes:cacheBytes,estimatedFrameBytes:frameBytes,estimatedRetainedBytes:frameBytes+retainedRangeBytes,retainedRangeBytes,peakEntries:cacheStats.peakEntries,peakRetainedFrames:cacheStats.peakFrames,peakEstimatedBytes:cacheStats.peakBytes,peakRangeBytes:cacheStats.peakRangeBytes,peakEstimatedTotalBytes:cacheStats.peakTotalBytes,evictions:cacheStats.evictions,closedBitmaps:cacheStats.closed,decodedFrames:cacheStats.decoded,cacheHits:cacheStats.hits,cacheMisses:cacheStats.misses,workerRequests:cacheStats.requests,cancelledRequests:cacheStats.cancellations,workerTerminations:cacheStats.workerTerminations,exactDraws:cacheStats.exactDraws,nearestDraws:cacheStats.nearestDraws,heldFrameDraws:cacheStats.heldFrameDraws,unavailableDraws:cacheStats.unavailableDraws,averageDecodeLatencyMs:cacheStats.decodeLatencyCount?cacheStats.decodeLatencyTotal/cacheStats.decodeLatencyCount:0,maxDecodeLatencyMs:cacheStats.decodeLatencyMax,averageExactWaitMs:cacheStats.waitCount?cacheStats.waitTotal/cacheStats.waitCount:0,maxExactWaitMs:cacheStats.waitMax,decoderQueuePeak:cacheStats.queueDepthPeak,decoderResets:cacheStats.decoderResets,rangeBytesFetched:cacheStats.rangeBytesFetched,rangeRequests:cacheStats.rangeRequestCount,rangeFetchMs:cacheStats.rangeFetchMs,metadataRangeBytes:workers.reduce((sum,state)=>sum+(state.metadataBytes||0),0),indexedSampleBytes,retainedCompressedSampleBytes:retainedRangeBytes,retainedBlobCount:0,workerCount:workerPool.size,activeClip:activeWorker?activeWorker.clip:null,standbyClip:standbyWorker?standbyWorker.clip:null,workerStartupMs:workerPool.size?Math.max(...workers.map(state=>state.startupMs||0)):0,clips:clips.map(c=>({total:c.total,syncFrames:c.syncFrames.length,sampleBytes:c.sampleBytes,ready:c.ready,done:c.done,error:c.error,failures:c.failures}))}};
+const baseFrameCacheStats=window.__frameCacheStats;
+window.__frameCacheStats=()=>{const stats=baseFrameCacheStats(),workers=[...workerPool.values()],retainedRangeBytes=workers.reduce((sum,state)=>sum+(state.rangeBytesInUse||0)+(state.fullFileBytes||0),0),rangePeakBytes=workers.reduce((sum,state)=>sum+(state.rangeBytesPeak||0),0),indexedSampleBytes=workers.reduce((sum,state)=>sum+(clips[state.clip].sampleBytes||0),0),frameCapacity=CACHE+MAX_REQUEST_FRAMES+MAX_STANDBY_SEED_FRAMES+MAX_MEDIA_WORKERS*MAX_DECODER_FRAMES,frameBudgetBytes=frameCapacity*FRAME_BYTES;cacheStats.peakTotalBytes=Math.max(cacheStats.peakTotalBytes||0,stats.estimatedFrameBytes+rangePeakBytes);return {...stats,totalFrameCapacity:frameCapacity,estimatedCapacityBytes:frameBudgetBytes,estimatedMaxRangeBytes:MAX_MEDIA_WORKERS*MAX_VIDEO_RANGE_BYTES,estimatedTotalCapacityBytes:frameBudgetBytes+MAX_MEDIA_WORKERS*MAX_VIDEO_RANGE_BYTES,estimatedRetainedBytes:stats.estimatedFrameBytes+retainedRangeBytes,retainedRangeBytes,peakRangeBytes:Math.max(cacheStats.peakRangeBytes,rangePeakBytes),peakEstimatedTotalBytes:cacheStats.peakTotalBytes,rangeBytesFetched:cacheStats.rangeBytesFetched,rangeRequests:cacheStats.rangeRequestCount,rangeFetchMs:cacheStats.rangeFetchMs,metadataRangeBytes:workers.reduce((sum,state)=>sum+(state.metadataBytes||0),0),indexedSampleBytes,retainedCompressedSampleBytes:retainedRangeBytes}}
+function cancelWorker(){if(prefetchTimer){clearTimeout(prefetchTimer);prefetchTimer=0}for(const state of [...workerPool.values()]){try{state.worker.postMessage({type:'cancel'})}catch{}stopWorker(state)}}
 // returns true when the canvas covers the stage
 function drawFlight(t,tTo){
   const v=videoAt(t);window.__flOk=true;
-  const W=innerWidth,H=innerHeight;if(cv.width!==W||cv.height!==H){cv.width=W;cv.height=H;drawnKey=''}
-  if(!v){cv.style.opacity='0';flightOn=false;return false}
-  const C=clips[v.c];const n=C.total||100;
-  if(!C.avail){cv.style.opacity='0';flightOn=false;return false}
-  const f=Math.min(n-1,v.p*(n-1)),i=Math.min(C.avail-1,Math.round(f));
-  // look-ahead toward where the scroll is heading
-  const vt=videoAt(tTo)||v;const list=[];
-  const tf=vt.c===v.c?Math.round(Math.min(n-1,vt.p*(n-1))):(vt.c>v.c?n-1:0);const dir=tf>=i?1:-1;
-  for(let k=0;k<=Math.abs(tf-i)+12&&list.length<CACHE-10;k++){const q=i+dir*k;if(q>=0&&q<C.avail)list.push(keyOf(v.c,q))}
-  if(vt.c!==v.c&&clips[vt.c].avail){const tc=clips[vt.c];for(let k=0;k<8;k++){const q=vt.c>v.c?k:tc.avail-1-k;if(q>=0&&q<tc.avail)list.push(keyOf(vt.c,q))}}
-  want(list);
-  let e=bmp.get(keyOf(v.c,i)),B=e&&e.b;window.__flOk=!!B;
-  if(!B){for(let d=1;d<6&&!B;d++){for(const q of [i-d,i+d]){const x=bmp.get(keyOf(v.c,q));if(x&&x.b){B=x.b;break}}}}
-  if(!B)B=lastB;if(!B){cv.style.opacity='0';flightOn=false;return false}
+  const W=innerWidth,H=innerHeight;if(!cx){setStyle(cv,'opacity','0');flightOn=false;return false}
+  if(!v){if(t<SPANS[0][0]){if(!activeWorker||activeWorker.clip!==0)requestFrames(0,19,1,clips[0].total||106)}else if(activeWorker||standbyWorker||frameCache.size){cancelWorker();clearBitmaps()}setStyle(cv,'opacity','0');flightOn=false;return false}
+  const C=clips[v.c],n=C.total||106;
+  const f=Math.min(n-1,v.p*(n-1)),i=Math.max(0,Math.min(n-1,Math.round(f)));
+  const dir=scrollDirection,span=SPANS[v.c],distanceToBoundary=dir>0?span[1]-t:t-span[0],adjacent=v.c+dir;
+  if(distanceToBoundary<=.75)prewarmWorker(adjacent);
+  requestFrames(v.c,i,dir,n);
+  let frameKey=keyOf(v.c,i),B=getBitmap(frameKey),exact=!!B;window.__flOk=exact;
+  if(exact)cacheStats.exactDraws++;else{frameKey=null;for(let d=1;d<6&&!B;d++){for(const q of [i-d,i+d]){const candidate=keyOf(v.c,q);B=getBitmap(candidate);if(B){frameKey=candidate;break}}}if(B)cacheStats.nearestDraws++}
+  if(!B&&lastB){B=lastB;frameKey=lastBFrameKey;cacheStats.heldFrameDraws++}if(!B){cacheStats.unavailableDraws++;setStyle(cv,'opacity','0');flightOn=false;return false}
   // dissolve to the night finale
   const fade=t<9.0?1:Math.max(0,1-(t-9.0)/0.3);
-  cv.style.opacity=fade.toFixed(3);flightOn=fade>=1;
-  const dk=W+'x'+H;if(B===lastB&&drawnKey===dk)return flightOn;
-  const s=Math.max(W/B.width,H/B.height),dw=B.width*s,dh=B.height*s;
-  cx.drawImage(B,(W-dw)/2,(H-dh)/2,dw,dh);lastB=B;drawnKey=dk;
+  setStyle(cv,'opacity',fade.toFixed(3));flightOn=fade>=1;
+  const dk=W+'x'+H+'@'+cv.width+'x'+cv.height;if(B===lastB&&drawnKey===dk)return flightOn;
+  const bw=bitmapWidth(B),bh=bitmapHeight(B),s=Math.max(W/bw,H/bh),dw=bw*s,dh=bh*s;
+  cx.drawImage(B,(W-dw)/2,(H-dh)/2,dw,dh);lastB=B;lastBFrameKey=frameKey;drawnKey=dk;
   return flightOn;
 }
 
@@ -387,6 +432,12 @@ const resi=$('resi'),tl=$('tl'),scrub=$('scrub'),now=$('now');
 const railLab=$('railLab'),stat=$('stat'),finale=$('finale'),trace=$('trace');
 const tags=[...document.querySelectorAll('.tag')];
 const burger=document.querySelector('.burger');
+const tagWidths=new WeakMap();
+function setStyle(el,name,value){if(el.style[name]!==value)el.style[name]=value}
+function setText(el,value){if(el.textContent!==value)el.textContent=value}
+function setClass(el,name,active){if(el.classList.contains(name)!==active)el.classList.toggle(name,active)}
+function measureTags(){for(const tag of tags)tagWidths.set(tag,tag.offsetWidth)}
+function resizeCanvas(){if(!cx)return;const W=Math.max(1,innerWidth),H=Math.max(1,innerHeight),maxPixels=SMALL()?1280*720:1600*900;const scale=Math.min(devicePixelRatio||1,1.5,Math.sqrt(maxPixels/(W*H))),width=Math.max(1,Math.floor(W*scale)),height=Math.max(1,Math.floor(H*scale));if(cv.width===width&&cv.height===height)return;cv.width=width;cv.height=height;cx.setTransform(width/W,0,0,height/H,0,0);cx.imageSmoothingEnabled=true;cx.imageSmoothingQuality='high';drawnKey=''}
 function scrollToTime(time,smooth=true){const range=maxScroll();if(!Number.isFinite(time)||range<=0)return;const t=Math.min(T_END,Math.max(0,time));scrollTo({top:t/T_END*range*.96,behavior:smooth&&!RM?'smooth':'auto'})}
 document.addEventListener('click',e=>{const link=e.target.closest('a[data-time]');if(link){e.preventDefault();scrollToTime(Number(link.dataset.time));document.querySelector('nav.main').classList.remove('menu-open');burger.setAttribute('aria-expanded','false')}});
 burger.addEventListener('click',()=>{const open=burger.getAttribute('aria-expanded')!=='true';burger.setAttribute('aria-expanded',String(open));document.querySelector('nav.main').classList.toggle('menu-open',open)});
@@ -414,68 +465,79 @@ function levelAt(t){
 }
 const pad=n=>String(n).padStart(2,'0');
 let lastT=-1, lastLevel=null, introAt=null;
-function render(t){
+function render(t,frameTime){
   const W=innerWidth,H=innerHeight;
   // scene layers
   for(const L of layers){const k=L.dataset.k;let [o,sc,px,py]=sample(K[k],t);{let iw,ih;if(W/H>IMG_AR){iw=W;ih=W/IMG_AR}else{ih=H;iw=H*IMG_AR}if(FU[k]!==undefined&&iw*sc>W*1.3)px+=(.5-(W/H<.6?FU[k]:.645))*iw*sc/W;const mx=Math.max(0,(iw*sc-W)/2/W),my=Math.max(0,(ih*sc-H)/2/H);px=Math.max(-mx,Math.min(mx,px));py=Math.max(-my,Math.min(my,py));}state[k]={o,sc,px,py};
-    L.style.opacity=o.toFixed(3);L.style.transform=`translate(${(px*W).toFixed(1)}px,${(py*H).toFixed(1)}px) scale(${sc.toFixed(4)})`;L.style.visibility=o>0.001?'visible':'hidden';}
+    setStyle(L,'opacity',o.toFixed(3));setStyle(L,'transform',`translate(${(px*W).toFixed(1)}px,${(py*H).toFixed(1)}px) scale(${sc.toFixed(4)})`);setStyle(L,'visibility',o>0.001?'visible':'hidden');}
   drawFlight(t,target);
   // hero text fade/blur/drift (1.2 -> 1.65)
   const hk=Math.min(1,Math.max(0,(t-1.2)/0.45));
-  const ik=introAt===null?0:(RM?1:Math.min(1,Math.max(0,(performance.now()-introAt-450)/900)));const ie=1-Math.pow(1-ik,3);
-  for(const el of [hero,dots,explore]){el.style.opacity=(el===hero?(1-hk):(1-hk)*ie).toFixed(3);el.style.filter=hk>0?`blur(${(8*hk).toFixed(2)}px)`:'none';el.style.transform=`translateY(${(-30*hk+(el===hero?0:(1-ie)*16)).toFixed(1)}px)`;el.style.pointerEvents=hk>.5?'none':''}
+  const ik=introAt===null?0:(RM?1:Math.min(1,Math.max(0,((frameTime||performance.now())-introAt-450)/900)));const ie=1-Math.pow(1-ik,3);
+  for(const el of [hero,dots,explore]){setStyle(el,'opacity',(el===hero?(1-hk):(1-hk)*ie).toFixed(3));setStyle(el,'filter',hk>0?`blur(${(8*hk).toFixed(2)}px)`:'none');setStyle(el,'transform',`translateY(${(-30*hk+(el===hero?0:(1-ie)*16)).toFixed(1)}px)`);setStyle(el,'pointerEvents',hk>.5?'none':'')}
   // level counter
   const lv=levelAt(t);
   rollSm(t<8.1?'VALLEY LEVEL':'SUMMIT LEVEL', t>=lastT);
-  counter.classList.toggle('big-on',t>=1.7);
-  cWord.textContent=lv===null?'GROUND':'LEVEL';
+  setClass(counter,'big-on',t>=1.7);
+  setText(cWord,lv===null?'GROUND':'LEVEL');
   if(lv===null)rollNum('FLOOR'.length&&'', t>=lastT); else rollNum(pad(lv), (lastLevel===null||lv>=lastLevel));
-  if(lv===null){cWord.textContent='GROUND FLOOR';cNum.style.display="none"}else{cNum.style.display=""}
+  if(lv===null){setText(cWord,'GROUND FLOOR');setStyle(cNum,'display','none')}else{setStyle(cNum,'display','')}
   lastLevel=lv;
   // bottom info caption
-  info.classList.toggle('show',t>=1.7&&t<9.25);
-  infoT.textContent=t<5.5?'24/7 SKI VALET':'245 m² · 3 BEDROOMS';
+  setClass(info,'show',t>=1.7&&t<9.25);
+  setText(infoT,t<5.5?'24/7 SKI VALET':'245 m² · 3 BEDROOMS');
   // progress dashes (entrance, lobby, façade, penthouse, rooftop)
-  dashes.classList.toggle('show',t>=1.7&&t<5.55);
-  const st=t<3.3?0:t<4.35?1:t<6.6?2:t<8.1?3:4;dashI.forEach((d,i)=>d.classList.toggle('on',i===st));
+  setClass(dashes,'show',t>=1.7&&t<5.55);
+  const st=t<3.3?0:t<4.35?1:t<6.6?2:t<8.1?3:4;dashI.forEach((d,i)=>setClass(d,'on',i===st));
   // rail label
   const lab=t<1.7?['01','']:t<3.4?['ARRIVAL','small']:t<4.35?['LOUNGE','small']:t<5.6?['FACADE','small']:t<6.9?['RESIDENCE','small']:t<8.3?['PANORAMIC','small']:t<9.25?['ROOFTOP','small']:['01',''];
   rollLab(lab[0],t>=lastT,lab[1]);
-  stat.classList.toggle('show',t>=4.75&&t<5.6);
+  setClass(stat,'show',t>=4.75&&t<5.6);
   // residence caption + timeline
-  resi.classList.toggle('show',t>=5.6&&t<8.1);
-  tl.classList.toggle('show',t>=5.6&&t<9.25);
-  const f=Math.min(1,Math.max(0,(t-5.6)/(9.25-5.6)));scrub.style.left=(f*100)+'%';now.style.left=(f*100)+'%';
-  tl.setAttribute('aria-valuenow',t.toFixed(1));
-  const mins=16*60+Math.round(f*270);now.textContent=`${Math.floor(mins/60)}:${pad(mins%60)} · ${t<7.0?'GOLDEN HOUR':t<8.2?'SUNSET':'DINING'}`;
+  setClass(resi,'show',t>=5.6&&t<8.1);
+  setClass(tl,'show',t>=5.6&&t<9.25);
+  const f=Math.min(1,Math.max(0,(t-5.6)/(9.25-5.6)));setStyle(scrub,'left',(f*100)+'%');setStyle(now,'left',(f*100)+'%');
+  const ariaValue=t.toFixed(1);if(tl.getAttribute('aria-valuenow')!==ariaValue)tl.setAttribute('aria-valuenow',ariaValue);
+  const mins=16*60+Math.round(f*270);setText(now,`${Math.floor(mins/60)}:${pad(mins%60)} · ${t<7.0?'GOLDEN HOUR':t<8.2?'SUNSET':'DINING'}`);
   // scene tags pinned to the image
   for(const g of tags){const k=g.dataset.k;const [x,y,o]=mapPoint(k,+g.dataset.u,+g.dataset.v);
-    const hw=g.offsetWidth/2+8;g.style.left=Math.min(W-hw,Math.max(hw,x)).toFixed(1)+'px';g.style.top=y.toFixed(1)+'px';g.classList.toggle('show',t>=+g.dataset.in&&t<+g.dataset.out&&o>.4);}
+    const hw=(tagWidths.get(g)||0)/2+8;setStyle(g,'left',Math.min(W-hw,Math.max(hw,x)).toFixed(1)+'px');setStyle(g,'top',y.toFixed(1)+'px');setClass(g,'show',t>=+g.dataset.in&&t<+g.dataset.out&&o>.4);}
   // finale
-  finale.classList.toggle('fin-on',t>=9.25);
+  setClass(finale,'fin-on',t>=9.25);
   // light trace up the tower edge (9.5 -> 10)
   const tk=Math.min(1,Math.max(0,(t-9.5)/0.5));
   if(state[6].o>0){const [x1,y1]=mapPoint(6,.7715,.875),[,y2]=mapPoint(6,.7715,.17);
-    trace.style.left=x1+'px';trace.style.top=y2+'px';trace.style.height=(y1-y2)+'px';
-    trace.style.transform=`scaleY(${ease(tk).toFixed(4)})`;trace.style.opacity=tk>0?Math.min(1,tk*3).toFixed(3):'0';}
-  else trace.style.opacity='0';
+    setStyle(trace,'left',x1+'px');setStyle(trace,'top',y2+'px');setStyle(trace,'height',(y1-y2)+'px');
+    setStyle(trace,'transform',`scaleY(${ease(tk).toFixed(4)})`);setStyle(trace,'opacity',tk>0?Math.min(1,tk*3).toFixed(3):'0');}
+  else setStyle(trace,'opacity','0');
   lastT=t;
 }
-// scroll -> timeline with damped follow
-let target=0,cur=0;
+// Render only when scroll, resize, decoding, or entrance animation needs a frame.
+let target=0,cur=0,renderFrameId=0,renderDirty=false,introUntil=0,scrollDirection=1;
 const maxScroll=()=>document.documentElement.scrollHeight-innerHeight;
-function readScroll(){target=Math.min(T_END,Math.max(0,scrollY/(maxScroll()*0.96)*T_END))}
+function scheduleRender(){renderDirty=true;if(disposed||document.hidden||renderFrameId)return;renderFrameId=requestAnimationFrame(renderFrame)}
+function renderFrame(){renderFrameId=0;if(disposed||document.hidden)return;const now=performance.now();if(!renderDirty&&now>=introUntil)return;renderDirty=false;cur=target;render(cur,now);if(performance.now()<introUntil&&!renderFrameId)renderFrameId=requestAnimationFrame(renderFrame)}
+function readScroll(){const range=maxScroll(),next=Math.min(T_END,Math.max(0,range>0?scrollY/(range*.96)*T_END:0));if(Math.abs(next-target)<.00001)return;scrollDirection=next>target?1:-1;target=next;scheduleRender()}
+function sizeImgs(){const W=innerWidth,H=innerHeight;let iw,ih;if(W/H>IMG_AR){iw=W;ih=W/IMG_AR}else{ih=H;iw=H*IMG_AR}const st=document.getElementById('stage').style,nextW=Math.ceil(iw)+'px',nextH=Math.ceil(ih)+'px';if(st.getPropertyValue('--iw')!==nextW)st.setProperty('--iw',nextW);if(st.getPropertyValue('--ih')!==nextH)st.setProperty('--ih',nextH)}
+function resizeStage(){sizeImgs();resizeCanvas();measureTags()}
+function handleResize(){resizeStage();readScroll();scheduleRender()}
+function handleVisibility(){if(document.hidden){if(renderFrameId)cancelAnimationFrame(renderFrameId);renderFrameId=0;renderDirty=true;cancelWorker();clearBitmaps();return}resizeStage();readScroll();scheduleRender()}
+function dispose(){if(disposed)return;disposed=true;if(renderFrameId)cancelAnimationFrame(renderFrameId);renderFrameId=0;cancelWorker();clearBitmaps()}
+history.scrollRestoration='manual';
+function forceOpeningFrame(){scrollTo({top:0,behavior:'auto'});target=cur=0;readScroll();scheduleRender()}
 addEventListener('scroll',readScroll,{passive:true});
-function sizeImgs(){const W=innerWidth,H=innerHeight;let iw,ih;if(W/H>IMG_AR){iw=W;ih=W/IMG_AR}else{ih=H;iw=H*IMG_AR}const st=document.getElementById('stage').style;st.setProperty('--iw',Math.ceil(iw)+'px');st.setProperty('--ih',Math.ceil(ih)+'px')}
-sizeImgs();addEventListener('resize',()=>{sizeImgs();readScroll();render(cur)});
-readScroll();cur=target;
-function loop(){cur=target;render(cur);requestAnimationFrame(loop)}
-render(cur);requestAnimationFrame(loop);
-window.__setT=v=>{cur=target=v;render(v)};window.__redraw=()=>render(cur);window.__cur=()=>cur;
+addEventListener('resize',handleResize,{passive:true});
+document.addEventListener('visibilitychange',handleVisibility);
+addEventListener('pagehide',event=>{if(!event.persisted)dispose()},{once:true});
+addEventListener('load',()=>requestAnimationFrame(forceOpeningFrame),{once:true});
+addEventListener('pageshow',()=>requestAnimationFrame(forceOpeningFrame));
+resizeStage();forceOpeningFrame();
+document.fonts?.ready.then(()=>{if(!disposed){measureTags();scheduleRender()}});
+window.__setT=v=>{cur=target=Math.min(T_END,Math.max(0,Number(v)||0));scheduleRender()};window.__redraw=scheduleRender;window.__cur=()=>cur;
 // load entrance (once): nav drops, headline rises with blur, UI fades in
-const go=()=>{if(document.body.classList.contains('ready'))return;document.body.classList.add('ready');introAt=performance.now();if(RM)return;
+const go=()=>{if(document.body.classList.contains('ready'))return;document.body.classList.add('ready');introAt=performance.now();introUntil=RM?introAt:introAt+1350;if(RM){scheduleRender();return}
   const seq=[['.util',0,-14],['nav.main',.05,-14],['#heroIn',.18,28],['#rail',.35,0],['#counter',.55,16],['.round',.6,16]];
-  for(const [s,d,y] of seq){const el=document.querySelector(s);if(!el)continue;el.animate([{opacity:0,transform:`translateY(${y}px)`,filter:y>20?'blur(10px)':'blur(0)'},{opacity:1,transform:'none',filter:'blur(0)'}],{duration:1000,delay:d*1000,easing:'cubic-bezier(.2,.8,.2,1)',fill:'backwards'});}};
+  for(const [s,d,y] of seq){const el=document.querySelector(s);if(!el)continue;el.animate([{opacity:0,transform:`translateY(${y}px)`,filter:y>20?'blur(10px)':'blur(0)'},{opacity:1,transform:'none',filter:'blur(0)'}],{duration:1000,delay:d*1000,easing:'cubic-bezier(.2,.8,.2,1)',fill:'backwards'});}scheduleRender()};
 const imgs=[...document.querySelectorAll('.layer img')].slice(0,1);
 Promise.race([Promise.all(imgs.map(i=>i.decode().catch(()=>{}))),new Promise(r=>setTimeout(r,2500))]).then(go);
 setTimeout(go,4000);
